@@ -30,7 +30,7 @@
 # =====================================================================================================================
 set -u -o pipefail
 
-SCRIPT_VERSION="3.0.0"
+SCRIPT_VERSION="3.1.0"
 ORIG_ARGS=("$@")
 ELEVATED=0
 RAPTOR_USER="raptor"
@@ -157,9 +157,28 @@ set_password() {   # set_password UTENTE PASSWORD
 printf '%s\n' "${C_B}Raptor AI - passo 1 di 2: l'utente raptor e le sue cartelle (script $SCRIPT_VERSION)${C_0}"
 [ "$(id -u)" -eq 0 ] || {
   ABS="$(readlink -f -- "$0")"
-  if [ "$ELEVATED" = 1 ]; then printf 'Non sono riuscito a diventare root con su: controlla la password di root e rilancia.\n' >&2; exit 1; fi
-  printf 'Servono i permessi di root: ti chiedo la password di root (su -). Su una scheda nuova e'"'"' quella di fabbrica.\n' >&2
+  if [ "$ELEVATED" = 1 ]; then printf 'Non sono riuscito a diventare root: controlla la password e rilancia.\n' >&2; exit 1; fi
   ARGS=""; for a in "${ORIG_ARGS[@]}"; do ARGS="$ARGS $(printf '%q' "$a")"; done
+  # 3.1.0: chi e' nel gruppo sudo usa la SUA password (niente bisogno della password di root, che su molte schede resta
+  # quella di fabbrica solo finche' nessuno la cambia); su - resta il ripiego per chi non e' nel gruppo sudo. -H
+  # (come -l di su -) porta $HOME a quello di root, cosi' quel che segue scrive dove si aspetta di scrivere.
+  if command -v sudo >/dev/null 2>&1 && id -nG 2>/dev/null | tr ' ' '\n' | grep -qx sudo; then
+    printf 'Servono i permessi di root: ti chiedo la TUA password (sudo).\n' >&2
+    exec sudo -H bash "$ABS" "${ORIG_ARGS[@]}" --elevated
+  fi
+  # 3.1.0: su alcune schede (es. indurite da Ksenia Bridge) l'utente root puo' essere stato tolto del tutto, non solo
+  # bloccato: id lo rileva in entrambi i casi (nessun utente root -> niente da provare con su -), passwd -S lo distingue
+  # da un root bloccato ma ancora presente. In nessuno dei due casi su - puo' funzionare: meglio dirlo subito e chiaro
+  # che lasciar fallire su - con un prompt password a vuoto.
+  if ! id root >/dev/null 2>&1; then
+    printf 'Servono i permessi di root, ma su questa scheda root non esiste piu'"'"' come utente: serve un account nel gruppo sudo (chi la amministra lo aggiunge con: sudo usermod -aG sudo NOMEUTENTE)\n' >&2
+    exit 1
+  fi
+  if [ "$(passwd -S root 2>/dev/null | awk '{print $2}')" = "L" ]; then
+    printf 'Servono i permessi di root, ma su questa scheda root risulta bloccato: serve un utente nel gruppo sudo, oppure sblocca root con: sudo passwd -u root\n' >&2
+    exit 1
+  fi
+  printf 'Servono i permessi di root: ti chiedo la password di root (su -). Su una scheda nuova e'"'"' quella di fabbrica.\n' >&2
   exec su - -c "bash $(printf '%q' "$ABS")$ARGS --elevated"
 }
 SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"

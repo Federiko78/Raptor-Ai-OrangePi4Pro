@@ -6,7 +6,7 @@
 # in /home/raptor: questo script, il pacchetto raptor_full_0.16.10_*.tar.gz (con il suo .sha256) e, se il pacchetto e' quello
 # "senza modelli", i modelli in /opt/raptor/models.
 #
-# Cosa fa, in tredici passi (e dice sempre cosa sta facendo):
+# Cosa fa, in dodici passi (e dice sempre cosa sta facendo):
 #    1. controlla l'ambiente e il pacchetto, e si accorge da solo se Raptor c'e' gia' in /opt/raptor (aggiornamento/ripetizione,
 #       non prima installazione); poi ti chiede conferma
 #    2. prima installazione: cambia le password di root e orangepi (oggi sono quelle di fabbrica), le scrivi TU, nascoste.
@@ -16,14 +16,12 @@
 #    5. installa i pacchetti che mancano (ffmpeg, numpy, opencv, yaml, cryptography, gcc, nftables, ...)
 #    6. crea l'ambiente virtuale Python
 #    7. installa Tailscale (assistenza remota dal pannello): di serie si', --no-tailscale per non installarlo
-#    8. se il kernel di questa scheda non ha il modulo tun (serve a Tailscale per creare il tunnel), lo compila dai
-#       sorgenti ufficiali del kernel della scheda e lo installa; se c'e' gia' non fa nulla
-#    9. verifica il pacchetto, lo estrae in /opt/raptor e controlla ogni file (MANIFEST.sha256)
-#   10. compila la libreria NPU (libraptor_npu.so)
-#   11. controlla i modelli (quelli del pacchetto, o copiati con FileZilla) e li sistema
-#   12. installa raptor-auth e raptor-admin. Telegram ed e-mail NON si configurano piu' da qui: si fanno dal pannello,
+#    8. verifica il pacchetto, lo estrae in /opt/raptor e controlla ogni file (MANIFEST.sha256)
+#    9. compila la libreria NPU (libraptor_npu.so)
+#   10. controlla i modelli (quelli del pacchetto, o copiati con FileZilla) e li sistema
+#   11. installa raptor-auth e raptor-admin. Telegram ed e-mail NON si configurano piu' da qui: si fanno dal pannello,
 #       pagina Notifications (token del bot e destinatari non passano mai per lo script o per il suo registro)
-#   13. installa e avvia i 5 servizi, controlla che tutto sia acceso e ti dice l'indirizzo del pannello.
+#   12. installa e avvia i 5 servizi, controlla che tutto sia acceso e ti dice l'indirizzo del pannello.
 #       In aggiornamento (programma cambiato) riavvia lui stesso i 5 servizi, cosi' la nuova versione parte subito
 #       invece di restare caricata in memoria quella vecchia
 #
@@ -55,7 +53,7 @@
 # =====================================================================================================================
 set -u -o pipefail
 
-SCRIPT_VERSION="3.3.0"
+SCRIPT_VERSION="3.4.0"
 ORIG_ARGS=("$@")
 ELEVATED=0
 RAPTOR_USER="raptor"
@@ -69,7 +67,7 @@ TAILSCALE="yes"                        # yes (di serie) | no
 NPU_BUILD=1
 ASSUME_YES=0
 FORCE=0
-NSTEPS=13
+NSTEPS=12
 SKIP_PASSWORDS=0
 UPGRADE=0                              # set below, step 1: Raptor is already in $R (any version) -- an upgrade/repair, not a first install
 
@@ -79,7 +77,11 @@ REF_NBGLINKER="de93bb4a7d86af67bc4ca597d12228b9b21b062601b18f33ca30393a2af4a842"
 
 PKGS=(ca-certificates curl openssl iproute2 iputils-ping nftables chrony network-manager
       python3 python3-venv python3-numpy python3-opencv python3-yaml python3-cryptography
-      ffmpeg gcc libc6-dev)
+      ffmpeg gcc libc6-dev nut-client nut-server wireguard-tools)
+# wireguard-tools da' solo i programmi (wg, wg-quick): sul kernel di serie della Orange Pi 4 Pro mancano i moduli
+# (wireguard e tun). Li compila il pannello stesso al primo "Enable" di Settings > VPN (WireGuard), da
+# deploy/board/wg_modules.sh -- non qui, perche' richiede ~300 MB di scarico e 10-20 minuti e non serve a chi
+# non usa la VPN.
 
 usage() { awk 'NR==1{next} /^# =+$/{n++; if(n==2) exit; next} n==1{sub(/^# ?/,""); print}' "$0"; }
 
@@ -218,9 +220,27 @@ set_password() {   # set_password UTENTE PASSWORD
 printf '%s\n' "${C_B}Raptor AI - passo 2 di 2: password, ambiente e installazione (script $SCRIPT_VERSION)${C_0}"
 [ "$(id -u)" -eq 0 ] || {
   ABS="$(readlink -f -- "$0")"
-  if [ "$ELEVATED" = 1 ]; then printf 'Non sono riuscito a diventare root con su: controlla la password di root e rilancia.\n' >&2; exit 1; fi
-  printf 'Servono i permessi di root: ti chiedo la password di root (su -).\n' >&2
+  if [ "$ELEVATED" = 1 ]; then printf 'Non sono riuscito a diventare root: controlla la password e rilancia.\n' >&2; exit 1; fi
   ARGS=""; for a in "${ORIG_ARGS[@]}"; do ARGS="$ARGS $(printf '%q' "$a")"; done
+  # 3.4.0: chi e' nel gruppo sudo usa la SUA password; su - resta il ripiego per chi non c'e'. -H porta $HOME a
+  # quello di root, come -l di su -, cosi' quel che segue scrive dove si aspetta di scrivere.
+  if command -v sudo >/dev/null 2>&1 && id -nG 2>/dev/null | tr ' ' '\n' | grep -qx sudo; then
+    printf 'Servono i permessi di root: ti chiedo la TUA password (sudo).\n' >&2
+    exec sudo -H bash "$ABS" "${ORIG_ARGS[@]}" --elevated
+  fi
+  # 3.4.0: su alcune schede (es. indurite da Ksenia Bridge) l'utente root puo' essere stato tolto del tutto, non solo
+  # bloccato: id lo rileva in entrambi i casi (nessun utente root -> niente da provare con su -), passwd -S lo distingue
+  # da un root bloccato ma ancora presente. In nessuno dei due casi su - puo' funzionare: meglio dirlo subito e chiaro
+  # che lasciar fallire su - con un prompt password a vuoto.
+  if ! id root >/dev/null 2>&1; then
+    printf 'Servono i permessi di root, ma su questa scheda root non esiste piu'"'"' come utente: serve un account nel gruppo sudo (chi la amministra lo aggiunge con: sudo usermod -aG sudo NOMEUTENTE)\n' >&2
+    exit 1
+  fi
+  if [ "$(passwd -S root 2>/dev/null | awk '{print $2}')" = "L" ]; then
+    printf 'Servono i permessi di root, ma su questa scheda root risulta bloccato: serve un utente nel gruppo sudo, oppure sblocca root con: sudo passwd -u root\n' >&2
+    exit 1
+  fi
+  printf 'Servono i permessi di root: ti chiedo la password di root (su -).\n' >&2
   exec su - -c "bash $(printf '%q' "$ABS")$ARGS --elevated"
 }
 SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
@@ -391,7 +411,7 @@ if [ -f "$R/web/web.py" ]; then
   if [ -n "$VER" ] && [ "${OLD:-}" = "$VER" ]; then
     info "Raptor $OLD e' gia' installato in $R (stessa versione del pacchetto): rifaccio i passi; il programma viene riscritto uguale, config, dati e modelli non si toccano"
   else
-    info "Raptor ${OLD:-?} e' gia' installato in $R: aggiorno alla ${VER:-?} (config, dati e modelli non si toccano). Riconosciuto da solo come aggiornamento: niente --force, niente domande sulla password gia' impostata; i servizi il cui programma e' cambiato li riavvio da solo al passo 13"
+    info "Raptor ${OLD:-?} e' gia' installato in $R: aggiorno alla ${VER:-?} (config, dati e modelli non si toccano). Riconosciuto da solo come aggiornamento: niente --force, niente domande sulla password gia' impostata; i servizi il cui programma e' cambiato li riavvio da solo al passo 12"
   fi
 fi
 
@@ -547,9 +567,27 @@ else
   say "  apt-get update ..."
   apt-get update -o DPkg::Lock::Timeout=300 2>&1 | tee -a "$LOG" | tail -n 3
   [ "${PIPESTATUS[0]}" -eq 0 ] || warn "apt-get update ha avuto problemi (un deposito non risponde?): provo a installare lo stesso"
-  say "  installo: ${MISSING[*]}"
-  apt-get install -y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${MISSING[@]}" 2>&1 | tee -a "$LOG" | tail -n 4
-  if [ "${PIPESTATUS[0]}" -eq 0 ]; then ok "pacchetti installati"; else bad "apt-get install e' fallito (vedi il registro $LOG)"; fi
+  # wireguard-tools va installato a parte, con --no-install-recommends: raccomanda "wireguard-modules (dal kernel) OPPURE
+  # wireguard-dkms" e su questo kernel (senza WireGuard di serie) il primo non c'e', quindi apt prenderebbe il secondo --
+  # compilando un modulo WireGuard tutto suo, mai verificato, invece di (o insieme a) quello di deploy/board/wg_modules.sh.
+  # Non ci serve: i moduli li compila il pannello stesso, solo se e quando servono (vedi sopra). Tutto il resto della lista
+  # resta installato come prima (coi suoi Recommends, dove servono davvero).
+  WG_MISSING=(); OTHER_MISSING=()
+  for p in "${MISSING[@]}"; do
+    if [ "$p" = "wireguard-tools" ]; then WG_MISSING+=("$p"); else OTHER_MISSING+=("$p"); fi
+  done
+  APT_OK=1
+  if [ "${#OTHER_MISSING[@]}" -gt 0 ]; then
+    say "  installo: ${OTHER_MISSING[*]}"
+    apt-get install -y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${OTHER_MISSING[@]}" 2>&1 | tee -a "$LOG" | tail -n 4
+    [ "${PIPESTATUS[0]}" -eq 0 ] || APT_OK=0
+  fi
+  if [ "${#WG_MISSING[@]}" -gt 0 ]; then
+    say "  installo: wireguard-tools (--no-install-recommends: niente wireguard-dkms)"
+    apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold wireguard-tools 2>&1 | tee -a "$LOG" | tail -n 4
+    [ "${PIPESTATUS[0]}" -eq 0 ] || APT_OK=0
+  fi
+  if [ "$APT_OK" = 1 ]; then ok "pacchetti installati"; else bad "apt-get install e' fallito (vedi il registro $LOG)"; fi
 fi
 for m in numpy cv2 yaml cryptography; do
   if python3 -c "import $m" >/dev/null 2>&1; then ok "python3: import $m"; else bad "python3 non riesce a importare '$m' (pacchetto mancante o rotto)"; fi
@@ -560,6 +598,10 @@ if command -v ffmpeg >/dev/null 2>&1; then
   if printf '%s\n' "$ENCODERS" | grep -w libx264 >/dev/null; then ok "ffmpeg con libx264 (serve alla copia live H.264)"; else bad "ffmpeg senza libx264: il Live Stream non funzionerebbe"; fi
 else bad "ffmpeg manca"; fi
 command -v gcc >/dev/null 2>&1 && ok "gcc presente (serve a compilare la libreria NPU)" || bad "gcc manca"
+command -v nut-scanner >/dev/null 2>&1 && ok "nut-scanner presente (pacchetto nut-client, serve a cercare l'UPS da Settings > Application)" \
+  || bad "nut-scanner manca (pacchetto nut-client): la scansione dell'UPS dal pannello non funzionerebbe"
+systemctl cat nut-server.service >/dev/null 2>&1 && ok "nut-server.service presente (pacchetto nut-server, serve a far funzionare l'UPS una volta configurato)" \
+  || bad "nut-server.service manca (pacchetto nut-server): il monitoraggio UPS non funzionerebbe anche con l'UPS configurato"
 command -v nft >/dev/null 2>&1 && ok "nftables presente (assistenza remota)" || warn "nft manca: l'assistenza remota non si potra' attivare"
 if [ "$N_BAD" -gt 0 ] && { ! command -v runuser >/dev/null 2>&1 || ! python3 -c "import numpy, cv2, yaml, cryptography" >/dev/null 2>&1; }; then
   die "mancano pacchetti indispensabili (vedi sopra): non vado avanti. Sistemali e rilancia."
@@ -588,76 +630,20 @@ elif [ "$NET" != 1 ]; then
 else
   say "  Installo Tailscale con lo script ufficiale di tailscale.com (aggiunge il suo deposito apt) ..."
   if curl -fsSL https://tailscale.com/install.sh | sh >>"$LOG" 2>&1 && command -v tailscale >/dev/null 2>&1; then
-    systemctl enable --now tailscaled >/dev/null 2>&1 || true
+    # 3.4.0: non avvio tailscaled QUI. Sul kernel di questa scheda TUN non c'e' di serie (vedi deploy/board/LEGGIMI.md):
+    # avviarlo adesso lo farebbe partire senza, e restare cosi' finche' qualcuno non lo riavvia a mano. Lo avvio invece
+    # al passo 8, dopo aver estratto il pacchetto (e con lui deploy/board/wg_modules.sh, che prepara TUN se serve).
     ok "Tailscale installato: $(tailscale version 2>/dev/null | head -1). Non e' ancora collegato: il collegamento lo fai dal pannello (Settings > Application > Tailscale)"
   else
     warn "installazione di Tailscale fallita (vedi il registro). Raptor funziona lo stesso; riprova con:  curl -fsSL https://tailscale.com/install.sh | sh"
   fi
 fi
 
-# ================================================================================================ 8. modulo kernel tun
-step 8 "Modulo kernel TUN (serve a Tailscale: il kernel di questa scheda non lo includeva)"
-KVER="$(uname -r)"
-if modprobe tun >/dev/null 2>&1 && [ -e /dev/net/tun ]; then
-  ok "il modulo tun c'e' gia' (kernel $KVER): niente da compilare"
-elif [ "$TAILSCALE" = no ]; then
-  info "tun non compilato (--no-tailscale). Se installi Tailscale dopo, serve anche questo: rilancia lo script senza --no-tailscale"
-elif [ "$NET" != 1 ]; then
-  warn "niente rete: non posso scaricare i sorgenti del kernel per compilare tun. Tailscale resta installato ma non si potra' collegare finche' non lo fai a mano (rilancia lo script quando la rete c'e')"
-elif [ ! -r /proc/config.gz ]; then
-  warn "non trovo /proc/config.gz (configurazione del kernel in esecuzione): non posso compilare tun. Serve assistenza"
-else
-  TUN_BASE="${KVER%-*}"                                  # es. 6.6.98 da 6.6.98-sun60iw2
-  TUN_EXTRA="${KVER#$TUN_BASE}"                           # es. -sun60iw2
-  TUN_MAJMIN="$(printf '%s' "$TUN_BASE" | cut -d. -f1-2)" # es. 6.6
-  TUN_BRANCH="orange-pi-$TUN_MAJMIN-${TUN_EXTRA#-}"       # es. orange-pi-6.6-sun60iw2 (convenzione Xunlong)
-  TUN_WORK="$R/build/kernel-tun"
-  TUN_FREE_KB="$(df -Pk "$R" 2>/dev/null | awk 'NR==2{print $4}')"
-  if [ -z "$TUN_EXTRA" ] || [ "$TUN_EXTRA" = "$KVER" ]; then
-    warn "la versione del kernel ($KVER) non e' nella forma che mi aspetto (X.Y.Z-nomechip): non provo a compilare tun. Tailscale resta installato ma senza questo modulo non si potra' collegare"
-  elif [ -n "$TUN_FREE_KB" ] && [ "$TUN_FREE_KB" -lt 4000000 ]; then
-    warn "poco spazio libero su disco (meno di 4 GB liberi su $R): per compilare il kernel non basta. Libera spazio e rilancia lo script per riprovare"
-  else
-    say "  Il kernel di questa scheda non ha il modulo tun: lo compilo dai sorgenti ufficiali Xunlong (ramo $TUN_BRANCH, stessa versione $KVER). Puo' volerci anche mezz'ora: non interrompere."
-    mkdir -p "$TUN_WORK"
-    BUILD_OK=1
-    if [ ! -d "$TUN_WORK/src/.git" ]; then
-      rm -rf "$TUN_WORK/src"
-      git clone --depth 1 --branch "$TUN_BRANCH" https://github.com/orangepi-xunlong/linux-orangepi.git "$TUN_WORK/src" >>"$LOG" 2>&1 || BUILD_OK=0
-    fi
-    if [ "$BUILD_OK" = 1 ]; then
-      ( cd "$TUN_WORK/src" \
-          && zcat /proc/config.gz >.config \
-          && scripts/config --module CONFIG_TUN \
-          && make olddefconfig >>"$LOG" 2>&1 \
-          && make EXTRAVERSION="$TUN_EXTRA" LOCALVERSION= -j"$(nproc)" vmlinux >>"$LOG" 2>&1 \
-          && make EXTRAVERSION="$TUN_EXTRA" LOCALVERSION= drivers/net/tun.ko >>"$LOG" 2>&1
-      ) || BUILD_OK=0
-    fi
-    TUN_KO="$TUN_WORK/src/drivers/net/tun.ko"
-    TUN_MAGIC=""
-    if [ "$BUILD_OK" = 1 ] && [ -f "$TUN_KO" ]; then
-      TUN_MAGIC="$( { /sbin/modinfo "$TUN_KO" 2>/dev/null || /usr/sbin/modinfo "$TUN_KO" 2>/dev/null; } | awk -F': *' '/^vermagic/{print $2}' | awk '{print $1}')"
-    fi
-    if [ "$BUILD_OK" = 1 ] && [ "$TUN_MAGIC" = "$KVER" ]; then
-      install -D -m 0644 "$TUN_KO" "/lib/modules/$KVER/kernel/drivers/net/tun.ko" && depmod -a "$KVER" && modprobe tun
-      if [ -e /dev/net/tun ]; then
-        printf 'tun\n' >/etc/modules-load.d/raptor-tun.conf
-        ok "modulo tun compilato e caricato (kernel $KVER). Resta anche dopo un riavvio (/etc/modules-load.d/raptor-tun.conf); sorgenti lasciati in $TUN_WORK/src per un'eventuale ricompilazione"
-      else
-        warn "il modulo tun e' stato copiato ma /dev/net/tun non c'e': prova 'modprobe tun' a mano e controlla il registro $LOG"
-      fi
-    else
-      warn "compilazione del modulo tun non riuscita, o la versione non corrisponde a quella in uso (vedi il registro $LOG). Tailscale resta installato ma non si potra' collegare finche' tun non c'e': rilancia questo script per riprovare, o chiedi assistenza"
-    fi
-  fi
-fi
-
-# ================================================================================================ 9. programma
-step 9 "Programma in $R"
+# ================================================================================================ 8. programma
+step 8 "Programma in $R"
 PARENT="$(dirname "$R")"
 if tar -xzf "$TAR" -C "$PARENT" --strip-components=1 --no-same-owner --no-overwrite-dir >>"$LOG" 2>&1; then ok "programma estratto in $R"; else die "estrazione fallita (disco pieno? vedi il registro)"; fi
-for d in alarm bin common detector install native notifications services tests watchdog web; do
+for d in alarm bin common deploy detector install native notifications services tests watchdog web; do
   [ -e "$R/$d" ] || continue
   chown -R "$RAPTOR_USER:$RAPTOR_USER" "$R/$d" && chmod -R u=rwX,g=rX,o=rX "$R/$d"
 done
@@ -674,16 +660,48 @@ fi
 INSTALLED_VER="$(sed -n 's/^VERSION *= *"\(.*\)".*/\1/p' "$R/web/web.py" | head -1)"
 [ "$INSTALLED_VER" = "$VER" ] && ok "versione installata: $INSTALLED_VER" || bad "versione installata '$INSTALLED_VER' diversa da quella del pacchetto '$VER'"
 
-# ================================================================================================ 10. libreria NPU
-step 10 "Libreria NPU (libraptor_npu.so)"
+# 3.4.0: se Tailscale c'e' (passo 7), il kernel di questa scheda non ha ne' WireGuard ne' TUN di serie (vedi
+# deploy/board/LEGGIMI.md): senza, tailscaled parte comunque ma resta senza un'interfaccia di rete propria.
+# Qui, DOPO l'estrazione del pacchetto (prima non esisteva ancora $R/deploy/board/wg_modules.sh), lo prepariamo
+# se serve e solo se serve: niente compilazione per chi non ha Tailscale, e con --check lo evitiamo anche a chi
+# il modulo ce l'ha gia' (es. Ksenia Bridge lo ha gia' installato). Il modulo compilato diventa attivo subito con
+# modprobe, senza aspettare un riavvio (wg_modules.sh fa gia' il depmod -a che modprobe deve poter trovare).
+if command -v tailscale >/dev/null 2>&1; then
+  WGMOD="$R/deploy/board/wg_modules.sh"
+  if [ -s "$WGMOD" ]; then
+    WGRC=0; bash "$WGMOD" --check >>"$LOG" 2>&1 || WGRC=$?
+    case "$WGRC" in
+      0) ok "modulo di rete per Tailscale/VPN: gia' presente" ;;
+      10)
+        say "  Preparo il modulo di rete per Tailscale/VPN (compilazione dai sorgenti del kernel, qualche minuto) ..."
+        if bash "$WGMOD" --install --yes >>"$LOG" 2>&1; then
+          modprobe tun 2>>"$LOG"; MPRC_TUN=$?
+          modprobe wireguard 2>>"$LOG" || true
+          [ "$MPRC_TUN" -eq 0 ] && ok "modulo compilato e caricato: Tailscale puo' collegarsi subito" \
+            || warn "modulo compilato ma 'modprobe tun' non e' riuscito (vedi il registro): riavvia la scheda, poi Tailscale si collega"
+        else
+          warn "preparazione del modulo non riuscita (vedi il registro): Tailscale resta installato ma potrebbe non collegarsi finche' non riprovi a mano (sudo $WGMOD --install --yes) o chiedi a chi segue Raptor"
+        fi
+        ;;
+      *) warn "questo kernel non e' tra quelli noti a wg_modules.sh ($WGRC): Tailscale potrebbe non collegarsi (vedi deploy/board/LEGGIMI.md e, se serve, chiedi a chi segue Raptor)" ;;
+    esac
+  else
+    warn "deploy/board/wg_modules.sh non presente nel pacchetto: non posso preparare il modulo di rete per Tailscale/VPN"
+  fi
+  systemctl reset-failed tailscaled >/dev/null 2>&1 || true
+  systemctl enable --now tailscaled >/dev/null 2>&1 || true
+fi
+
+# ================================================================================================ 9. libreria NPU
+step 9 "Libreria NPU (libraptor_npu.so)"
 if [ "$NPU_BUILD" != 1 ]; then info "saltata (--no-npu-build)"
 elif [ ! -f "$R/native/vendor/include/vip_lite.h" ]; then warn "manca $R/native/vendor/include/vip_lite.h: libreria NPU non compilata"
 elif [ ! -f /usr/lib/libVIPhal.so ]; then warn "manca /usr/lib/libVIPhal.so: libreria NPU non compilata"
 elif as_raptor bash "$R/detector/npu/build.sh" >>"$LOG" 2>&1 && [ -f "$R/detector/npu/libraptor_npu.so" ]; then ok "libraptor_npu.so compilata"
 else bad "compilazione della libreria NPU fallita (vedi il registro): il motore funzionera' senza NPU finche' non la sistemi"; fi
 
-# ================================================================================================ 11. modelli
-step 11 "Modelli (in $R/models)"
+# ================================================================================================ 10. modelli
+step 10 "Modelli (in $R/models)"
 MODELS="$R/models"
 # a) la cartella copiata invece del suo contenuto: models/models/<id>/... -> models/<id>/...
 if [ -d "$MODELS/models" ]; then
@@ -754,8 +772,8 @@ elif [ "${N_BADM:-0}" -eq 0 ]; then
   warn "nessun modello in $MODELS: senza non c'e' rilevamento. Copiali con FileZilla in $MODELS e rilancia questo script (rifa' solo quello che manca)"
 fi
 
-# ================================================================================================ 12. root e notifiche
-step 12 "Programmi di root"
+# ================================================================================================ 11. root e notifiche
+step 11 "Programmi di root"
 if python3 -I "$R/bin/raptor-auth" install >>"$LOG" 2>&1 && [ -x /usr/local/sbin/raptor-auth ]; then ok "raptor-auth installato in /usr/local/sbin (recupero password del pannello)"
 else bad "installazione di raptor-auth fallita"; fi
 if python3 -I "$R/services/admin/install.py" >>"$LOG" 2>&1; then ok "raptor-admin installato (rete, ora, spegnimento, assistenza remota dal pannello)"
@@ -766,26 +784,49 @@ else info "l'amministratore del pannello lo crei dalla pagina web, non da riga d
 # sempre dal pannello, pagina Notifications (token del bot e destinatari non devono passare per lo script o il registro).
 info "notifiche (Telegram, e-mail): le configuri dal pannello, pagina Notifications"
 
-# ================================================================================================ 13. servizi e controlli
-step 13 "Servizi (partono anche a ogni avvio della scheda) e controlli finali"
+# ================================================================================================ 12. servizi e controlli
+step 12 "Servizi (partono anche a ogni avvio della scheda) e controlli finali"
+# porta del pannello: 0.16.24, 5000 -> 60000 di serie (5000 e' la stessa porta usata dai NAS Synology e da altri
+# prodotti, quindi in rete mista entrava facilmente in conflitto). OLD_PORT e' la porta del servizio *gia' installato*
+# (se c'e'), letta PRIMA che il prossimo comando lo sovrascriva: serve solo per l'avviso di cambio porta qui sotto.
+OLD_PORT="$(sed -n 's/.*--port \([0-9]\+\).*/\1/p' /etc/systemd/system/raptor-web.service 2>/dev/null | head -n1)"
+if [ "$PANEL_PORT" != "60000" ]; then
+  if echo "$PANEL_PORT" | grep -qE '^[0-9]+$' && [ "$PANEL_PORT" -ge 1 ] && [ "$PANEL_PORT" -le 65535 ]; then
+    sed -i "s/--port 60000/--port $PANEL_PORT/" "$R/services/units/raptor-web.service"
+    info "pannello: porta personalizzata $PANEL_PORT (RAPTOR_PANEL_PORT) al posto della 60000 di serie"
+  else
+    warn "RAPTOR_PANEL_PORT='$PANEL_PORT' non e' un numero di porta valido (1-65535): uso la porta di serie 60000"
+    PANEL_PORT="60000"
+  fi
+fi
 python3 -I "$R/services/raptor_services.py" install 2>&1 | tee -a "$LOG" | sed 's/^/         /'
 RC="${PIPESTATUS[0]}"
-if [ "$RC" -eq 0 ]; then ok "5 servizi installati, abilitati e avviati; controllo di indipendenza superato"; else bad "l'installazione dei servizi ha segnalato problemi (sopra)"; fi
+if [ "$RC" -eq 0 ]; then ok "6 servizi installati, abilitati e avviati; controllo di indipendenza superato"; else bad "l'installazione dei servizi ha segnalato problemi (sopra)"; fi
 
 # raptor_services.py install() non riavvia mai un servizio gia' attivo (sceglie cosi' apposta, per non fermare la
-# sorveglianza con un semplice "rilancia lo script"); ma qui e' un aggiornamento appena estratto in $R, quindi i 5
+# sorveglianza con un semplice "rilancia lo script"); ma qui e' un aggiornamento appena estratto in $R, quindi i 6
 # servizi vanno riavviati per forza, altrimenti restano in memoria col programma vecchio (es. il pannello continua a
 # mostrare la versione precedente finche' qualcuno non li riavvia a mano).
-if [ "$UPGRADE" = 1 ] && [ "${OLD:-}" != "${VER:-}" ]; then
-  info "aggiornamento ${OLD:-?} -> $VER: riavvio i 5 servizi perche' il programma e' cambiato (qualche secondo di interruzione)"
-  if systemctl restart raptor-detector raptor-web raptor-watchdog raptor-notifications raptor-alarm-monitor 2>>"$LOG"; then
-    ok "5 servizi riavviati"
+#
+# Riavvia sempre quando UPGRADE=1, A PRESCINDERE dal numero di versione (prima si riavviava solo se OLD != VER: durante
+# lo sviluppo si pubblicano piu' pacchetti diversi sotto lo stesso numero -- es. "0.16.17" ricompilato piu' volte nello
+# stesso giorno mentre si aggiusta la pipeline -- e con quel controllo una reinstallazione a parita' di versione non
+# riavviava nulla: i file nuovi finivano sul disco ma i 6 servizi restavano in memoria col programma di prima, senza
+# nessun avviso. Il confronto OLD/VER non dice nulla su se il CONTENUTO del pacchetto e' davvero cambiato, quindi non e'
+# un segnale affidabile per decidere se serve il riavvio -- l'unico modo sicuro e' riavviare sempre a ogni aggiornamento).
+if [ "$UPGRADE" = 1 ]; then
+  info "aggiornamento ${OLD:-?} -> $VER: riavvio i 6 servizi (qualche secondo di interruzione)"
+  if systemctl restart raptor-detector raptor-web raptor-watchdog raptor-notifications raptor-alarm-monitor raptor-ups 2>>"$LOG"; then
+    ok "6 servizi riavviati"
   else
     bad "il riavvio di uno o piu' servizi ha dato un errore (vedi il registro): guarda sotto quali sono attivi e, se serve, riavvia a mano con 'systemctl restart raptor-NOME'"
   fi
+  if [ -n "$OLD_PORT" ] && [ "$OLD_PORT" != "$PANEL_PORT" ]; then
+    warn "LA PORTA DEL PANNELLO E' CAMBIATA: prima $OLD_PORT, ora $PANEL_PORT -- aggiorna segnalibri, scorciatoie sul telefono/tablet ed eventuali regole del router che puntano alla porta vecchia"
+  fi
 fi
 
-for u in detector web watchdog notifications alarm-monitor; do
+for u in detector web watchdog notifications alarm-monitor ups; do
   st="inactive"
   for _ in 1 2 3 4 5 6 7 8 9 10; do st="$(systemctl is-active "raptor-$u" 2>/dev/null)"; [ "$st" = active ] && break; sleep 1; done
   en="$(systemctl is-enabled "raptor-$u" 2>/dev/null)"
